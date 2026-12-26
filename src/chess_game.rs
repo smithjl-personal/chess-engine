@@ -8,11 +8,18 @@ use crate::runtime_calculated_constants::Constants;
 use crate::transposition_table_entry::{TranspositionTableEntry, TranspositionTableNodeType};
 use std::collections::HashMap;
 use std::io;
+use std::time::{Duration, Instant};
 
 // Being mated right now. A mate further away is worth one less per ply, so that faster mates are
 // preferred. Regular evaluations are nowhere near this large.
 pub const MATE_EVALUATION: i64 = 1_000_000;
 const MATE_THRESHOLD: i64 = MATE_EVALUATION - 10_000;
+
+// The most time to spend on one move.
+pub const MAX_MOVE_TIME: Duration = Duration::from_secs(5);
+
+// Tiny endgames can be searched to any depth instantly, so there has to be a limit.
+const MAX_SEARCH_DEPTH: u32 = 64;
 
 fn mated_evaluation(is_white_mated: bool, ply: u32) -> i64 {
     let evaluation = MATE_EVALUATION - ply as i64;
@@ -83,6 +90,10 @@ pub struct ChessGame<'a> {
 
     pub legal_moves: Vec<Move>,
 
+    // Set while searching with a time limit.
+    search_deadline: Option<Instant>,
+    search_stopped: bool,
+
     pub debug_minimax_calls: u64,
     pub debug_mimimax_moves_made: Vec<Move>,
 }
@@ -107,6 +118,9 @@ impl<'a> ChessGame<'a> {
             occupancy_bitboards: [0; 3],
 
             legal_moves: vec![],
+
+            search_deadline: None,
+            search_stopped: false,
 
             debug_minimax_calls: 0,
             debug_mimimax_moves_made: vec![],
@@ -2211,7 +2225,7 @@ impl<'a> ChessGame<'a> {
             }
 
             // Let the bot make a move.
-            let bot_move = self.get_bot_move();
+            let bot_move = self.get_bot_move(MAX_MOVE_TIME);
             println!("Bot is playing {}", bot_move.move_to_str());
             self.make_move(&bot_move, true);
 
@@ -2223,58 +2237,54 @@ impl<'a> ChessGame<'a> {
         }
     }
 
-    pub fn get_bot_move(&mut self) -> Move {
+    pub fn get_bot_move(&mut self, time_budget: Duration) -> Move {
         if self.legal_moves.len() == 0 {
             panic!("Something has gone wrong, called get_bot_move when no legal moves were available...");
         }
 
         //let (evaluation, best_move) = self.minimax(4, std::i64::MIN, std::i64::MAX);
-        let (evaluation, best_move) = self.iterative_deepening_minimax();
+        let (_, best_move) = self.iterative_deepening_minimax(time_budget);
 
         return best_move.unwrap();
     }
 
-    pub fn get_bot_move_debug(&mut self) -> Move {
+    pub fn get_bot_move_debug(&mut self, time_budget: Duration) -> Move {
         if self.legal_moves.len() == 0 {
             panic!("Something has gone wrong, called get_bot_move when no legal moves were available...");
         }
 
-        let (evaluation, best_move) = self.iterative_deepening_minimax();
+        let (evaluation, best_move) = self.iterative_deepening_minimax(time_budget);
 
         println!("Best move evaluation {evaluation}");
 
         return best_move.unwrap();
     }
 
-    pub fn iterative_deepening_minimax(&mut self) -> (i64, Option<Move>) {
-        let start_time = std::time::SystemTime::now();
-        let mut best_evaluation: i64 = 0;
-        let mut best_move: Option<Move> = None;
-        let mut search_depth = 1;
+    // Searches deeper and deeper until the time is up. The first depth always completes, so there
+    // is a best move whenever there are legal moves.
+    pub fn iterative_deepening_minimax(&mut self, time_budget: Duration) -> (i64, Option<Move>) {
+        let deadline = Instant::now() + time_budget;
+        let (mut best_evaluation, mut best_move) = self.minimax(1, std::i64::MIN, std::i64::MAX);
 
-        // Iteratively deepen...
-        loop {
-            //println!("Currently searching depth {search_depth}");
-
-            // Search at the current depth.
-            (best_evaluation, best_move) = self.minimax(search_depth, std::i64::MIN, std::i64::MAX);
-
-            // See how long that last operation took. If it was too long, stop the search.
-            let time_spent_ms = std::time::SystemTime::now()
-                .duration_since(start_time)
-                .expect("Time went back?")
-                .as_millis();
-            if time_spent_ms >= 5_000 {
+        self.search_deadline = Some(deadline);
+        for search_depth in 2..=MAX_SEARCH_DEPTH {
+            // Searching deeper cannot improve a mate that is within the depth we already searched.
+            let plies_to_mate = MATE_EVALUATION - best_evaluation.abs();
+            if plies_to_mate < search_depth as i64 {
                 break;
             }
 
-            //println!("Currently spent {time_spent_ms}ms");
+            let (evaluation, found_move) =
+                self.search(search_depth, 0, std::i64::MIN, std::i64::MAX);
 
-            // Otherwise, increase our depth and continue!
-            search_depth += 1;
+            // Ran out of time, keep the result of the last completed depth.
+            if self.search_stopped {
+                break;
+            }
+            (best_evaluation, best_move) = (evaluation, found_move);
         }
-
-        //println!("This search reached depth {search_depth}");
+        self.search_deadline = None;
+        self.search_stopped = false;
 
         // Return the best moves we found.
         return (best_evaluation, best_move);
@@ -2293,6 +2303,14 @@ impl<'a> ChessGame<'a> {
         mut beta: i64,
     ) -> (i64, Option<Move>) {
         self.debug_minimax_calls += 1;
+
+        // Out of time, every caller will discard this result.
+        if let Some(deadline) = self.search_deadline {
+            if self.search_stopped || Instant::now() >= deadline {
+                self.search_stopped = true;
+                return (0, None);
+            }
+        }
 
         // The window shrinks during the search, but the result is a bound relative to the original.
         let original_alpha = alpha;
@@ -2361,6 +2379,10 @@ impl<'a> ChessGame<'a> {
 
                 // Get the evaluation of that position.
                 (temp_evaluation, _) = self.search(depth - 1, ply + 1, alpha, beta);
+                self.unmake_move(legal_move);
+                if self.search_stopped {
+                    break;
+                }
 
                 // See if it's better.
                 if temp_evaluation > best_evaluation {
@@ -2370,12 +2392,10 @@ impl<'a> ChessGame<'a> {
 
                 // Prune.
                 if best_evaluation > beta {
-                    self.unmake_move(legal_move);
                     break;
                 }
 
-                // Undo the move, track alpha.
-                self.unmake_move(legal_move);
+                // Track alpha.
                 alpha = i64::max(alpha, best_evaluation);
             }
         } else {
@@ -2386,6 +2406,10 @@ impl<'a> ChessGame<'a> {
 
                 // Get the evaluation of that position.
                 (temp_evaluation, _) = self.search(depth - 1, ply + 1, alpha, beta);
+                self.unmake_move(legal_move);
+                if self.search_stopped {
+                    break;
+                }
 
                 // See if it's better.
                 if temp_evaluation < best_evaluation {
@@ -2395,18 +2419,21 @@ impl<'a> ChessGame<'a> {
 
                 // Prune.
                 if best_evaluation < alpha {
-                    self.unmake_move(legal_move);
                     break;
                 }
 
-                // Undo the move, track beta.
-                self.unmake_move(legal_move);
+                // Track beta.
                 beta = i64::min(beta, best_evaluation);
             }
         }
 
         // Restore legal moves before exiting.
         self.set_legal_moves(Some(temp_legal_move_clone));
+
+        // The result is incomplete, so do not store it.
+        if self.search_stopped {
+            return (0, None);
+        }
 
         // Find out transposition table node type.
         let node: TranspositionTableNodeType;

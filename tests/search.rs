@@ -1,11 +1,13 @@
 mod common;
 
 use chess_engine::chess_game::ChessGame;
+use chess_engine::lichess::move_time_budget;
 use chess_engine::runtime_calculated_constants::Constants;
 use chess_engine::transposition_table_entry::{
     TranspositionTableEntry, TranspositionTableNodeType,
 };
 use common::*;
+use std::time::{Duration, Instant};
 
 // Plain alpha-beta with the same rules as the engine, but without a transposition table.
 fn reference(game: &mut ChessGame, depth: u32, mut alpha: i64, mut beta: i64) -> i64 {
@@ -118,4 +120,65 @@ fn plays_the_fastest_mate() {
     for depth in 3..=5 {
         assert_mates_in("7k/8/8/8/8/8/R7/1R4K1 w - - 0 1", 2, depth);
     }
+}
+
+#[test]
+fn search_stops_when_the_time_is_up() {
+    let constants = Constants::new();
+    for fen in ALL_POSITIONS {
+        let mut game = game_from_fen(&constants, fen);
+        let (hash, pieces) = (game.zobrist_hash, game.piece_bitboards);
+        let legal_moves = game.legal_moves.clone();
+
+        let start = Instant::now();
+        let (_, best_move) = game.iterative_deepening_minimax(Duration::from_millis(200));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "{elapsed:?} for {fen}"
+        );
+
+        // Stopping halfway must not leave any moves on the board.
+        assert!(legal_moves.contains(&best_move.unwrap()));
+        assert_eq!(game.zobrist_hash, hash);
+        assert_eq!(game.piece_bitboards, pieces);
+        assert_eq!(game.legal_moves, legal_moves);
+        assert_eq!(
+            game.export_fen(),
+            game_from_fen(&constants, fen).export_fen()
+        );
+    }
+}
+
+#[test]
+fn finds_a_move_without_any_time() {
+    let constants = Constants::new();
+    let mut game = game_from_fen(&constants, KIWIPETE);
+    let (_, best_move) = game.iterative_deepening_minimax(Duration::ZERO);
+    assert!(best_move.is_some());
+}
+
+#[test]
+fn timed_search_stops_early_with_the_fastest_mate() {
+    let constants = Constants::new();
+    let mut game = game_from_fen(&constants, "7k/8/8/8/8/8/R7/1R4K1 w - - 0 1");
+    let start = Instant::now();
+    for _ in 0..3 {
+        let (_, best_move) = game.iterative_deepening_minimax(Duration::from_secs(20));
+        game.make_move(&best_move.unwrap(), true);
+    }
+    assert!(game.is_checkmate());
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn time_budget_depends_on_the_clock() {
+    // Plenty of time, including the huge value used for games without a clock.
+    assert_eq!(move_time_budget(900_000, 10_000), Duration::from_secs(5));
+    assert_eq!(move_time_budget(i32::MAX as u32, 0), Duration::from_secs(5));
+    // Bullet.
+    assert_eq!(move_time_budget(60_000, 0), Duration::from_secs(2));
+    // Almost out of time, a large increment must not make us lose on time.
+    assert_eq!(move_time_budget(1_000, 10_000), Duration::from_millis(250));
+    assert_eq!(move_time_budget(0, 0), Duration::ZERO);
 }
