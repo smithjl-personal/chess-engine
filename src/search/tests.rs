@@ -29,8 +29,9 @@ fn reference(searcher: &mut Searcher, position: &mut Position, depth: u8, ply: u
 
 #[test]
 fn pruning_does_not_change_the_score() {
-    for fen in POSITIONS {
-        for depth in 1..=3 {
+    // The reference is very slow in positions with many captures.
+    for (fen, max_depth) in [(START_FEN, 3), (KIWIPETE, 1), (MIDDLEGAME, 2), (ENDGAME, 4)] {
+        for depth in 1..=max_depth {
             let mut position = game(fen).position().clone();
             let expected = reference(&mut Searcher::new(1), &mut position, depth, 0);
             let result = Searcher::new(16).search(&game(fen), &Limits::depth(depth), |_, _| ());
@@ -110,4 +111,24 @@ fn does_not_stop_in_the_middle_of_an_exchange() {
     let fen = "4k3/2p5/3p4/8/8/8/3Q4/4K3 w - - 0 1";
     let result = Searcher::new(1).search(&game(fen), &Limits::depth(1), |_, _| ());
     assert_ne!(result.best_move.unwrap().to_string(), "d2d6");
+}
+
+#[test]
+fn recognizes_draws() {
+    for (fen, reason) in [
+        // White is far behind, but can keep giving checks on e8 and h5.
+        ("6k1/6p1/8/7Q/8/8/qr6/7K w - - 0 1", "perpetual check"),
+        ("4k3/8/8/8/8/8/8/R3K3 w - - 99 80", "50-move rule"),
+        ("4k3/8/8/8/8/8/8/3NK3 w - - 0 1", "insufficient material"),
+    ] {
+        let result = Searcher::new(1).search(&game(fen), &Limits::depth(6), |_, _| ());
+        assert_eq!(result.score, DRAW, "{reason}");
+    }
+}
+
+#[test]
+fn mate_beats_the_fifty_move_rule() {
+    let fen = "7k/8/5KQ1/8/8/8/8/8 w - - 99 80";
+    let result = Searcher::new(1).search(&game(fen), &Limits::depth(3), |_, _| ());
+    assert_eq!(result.score, MATE - 1);
 }

@@ -14,7 +14,7 @@ pub use score::{plies_to_mate, Score, DRAW, INFINITY, MATE, MAX_PLY};
 use crate::board::Position;
 use crate::eval::evaluate;
 use crate::game::Game;
-use crate::movegen::{is_legal, legal_moves, pseudo_legal_moves, MoveFilter};
+use crate::movegen::{has_legal_move, is_legal, legal_moves, pseudo_legal_moves, MoveFilter};
 use crate::moves::Move;
 use limits::Timer;
 use ordering::{is_tactical, MovePicker, QuietHistory};
@@ -49,6 +49,8 @@ impl SearchResult {
 pub struct Searcher {
     table: TranspositionTable,
     history: QuietHistory,
+    /// The hashes of all positions before the current one, including the ones in the game.
+    path: Vec<u64>,
     timer: Timer,
     nodes: u64,
     /// The best move so far at the current depth.
@@ -60,6 +62,7 @@ impl Searcher {
         Searcher {
             table: TranspositionTable::new(hash_megabytes),
             history: QuietHistory::new(),
+            path: Vec::new(),
             timer: Timer::start(&Limits::default()),
             nodes: 0,
             root_best: None,
@@ -107,6 +110,7 @@ impl Searcher {
         let start = Instant::now();
         self.timer = Timer::start(limits);
         self.nodes = 0;
+        self.path = game.history().to_vec();
         self.table.start_new_search();
         self.history.start_new_search();
 
@@ -159,6 +163,9 @@ impl Searcher {
         mut alpha: Score,
         beta: Score,
     ) -> Score {
+        if ply > 0 && self.is_draw(position) {
+            return DRAW;
+        }
         if depth == 0 {
             return self.quiescence(position, ply, alpha, beta);
         }
@@ -187,7 +194,9 @@ impl Searcher {
             }
 
             let undo = position.make_move(m);
+            self.path.push(hash);
             let score = -self.negamax(position, depth - 1, ply + 1, -beta, -alpha);
+            self.path.pop();
             position.unmake_move(m, undo);
             if self.timer.is_stopped() {
                 return DRAW;
@@ -280,6 +289,22 @@ impl Searcher {
             return mated_in(ply);
         }
         best_score
+    }
+
+    /// One repetition is enough to call it a draw. If going back to an earlier position is the best
+    /// that both sides can do, then they can do that again.
+    fn is_draw(&self, position: &Position) -> bool {
+        // Captures and pawn moves can never be undone, so there is no need to look further back.
+        // It takes at least 4 plies to repeat a position.
+        let clock = position.halfmove_clock() as usize;
+        let is_repetition = (4..=clock.min(self.path.len()))
+            .step_by(2)
+            .any(|plies| self.path[self.path.len() - plies] == position.hash());
+
+        // Mate on the last move takes precedence over the 50-move rule.
+        let is_fifty_moves = clock >= 100 && (!position.is_in_check() || has_legal_move(position));
+
+        is_repetition || is_fifty_moves || position.is_insufficient_material()
     }
 
     fn count_node(&mut self) {
