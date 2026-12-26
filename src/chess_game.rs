@@ -1733,8 +1733,11 @@ impl<'a> ChessGame<'a> {
             attacks = pop_bit(attacks, target_square);
         }
 
-        // Castling
-        if can_castle_short {
+        // Castling is not allowed while in check.
+        let is_in_check = (can_castle_short || can_castle_long)
+            && self.is_square_attacked(source_square, their_color);
+
+        if can_castle_short && !is_in_check {
             // 1. Make sure squares are empty.
             let squares_should_be_empty =
                 set_bit(0, king_starting_square + 1) | set_bit(0, king_starting_square + 2);
@@ -1767,7 +1770,7 @@ impl<'a> ChessGame<'a> {
             }
         }
 
-        if can_castle_long {
+        if can_castle_long && !is_in_check {
             // 1. Make sure squares are empty.
             let squares_should_be_empty = set_bit(0, king_starting_square - 1)
                 | set_bit(0, king_starting_square - 2)
