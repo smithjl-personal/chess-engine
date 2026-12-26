@@ -4,4 +4,4 @@
 challengers = ["The_Big_C"]
 
 # The most time to spend on a single move. The bot uses less when its clock is running low.
-max_seconds_per_move = 5.0
+max_seconds_per_move = 15.0
