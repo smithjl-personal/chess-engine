@@ -4,6 +4,7 @@
 //! score for the opponent only needs to be negated.
 
 mod limits;
+mod ordering;
 mod score;
 mod table;
 
@@ -13,9 +14,10 @@ pub use score::{plies_to_mate, Score, DRAW, INFINITY, MATE, MAX_PLY};
 use crate::board::Position;
 use crate::eval::evaluate;
 use crate::game::Game;
-use crate::movegen::legal_moves;
+use crate::movegen::{has_legal_move, is_legal, legal_moves, pseudo_legal_moves, MoveFilter};
 use crate::moves::Move;
 use limits::Timer;
+use ordering::{is_tactical, MovePicker, QuietHistory};
 use score::mated_in;
 use std::time::{Duration, Instant};
 use table::{Bound, TranspositionTable};
@@ -46,6 +48,7 @@ impl SearchResult {
 /// Holds everything that is worth keeping between the moves of a game.
 pub struct Searcher {
     table: TranspositionTable,
+    history: QuietHistory,
     timer: Timer,
     nodes: u64,
     /// The best move so far at the current depth.
@@ -56,6 +59,7 @@ impl Searcher {
     pub fn new(hash_megabytes: usize) -> Self {
         Searcher {
             table: TranspositionTable::new(hash_megabytes),
+            history: QuietHistory::new(),
             timer: Timer::start(&Limits::default()),
             nodes: 0,
             root_best: None,
@@ -65,6 +69,7 @@ impl Searcher {
     /// Forgets everything, for when a new game starts.
     pub fn clear(&mut self) {
         self.table.clear();
+        self.history = QuietHistory::new();
     }
 
     /// The moves that both sides are expected to play, starting with the given move.
@@ -103,6 +108,7 @@ impl Searcher {
         self.timer = Timer::start(limits);
         self.nodes = 0;
         self.table.start_new_search();
+        self.history.start_new_search();
 
         let mut position = game.position().clone();
         let mut result = SearchResult {
@@ -113,9 +119,7 @@ impl Searcher {
             time: Duration::ZERO,
         };
         if result.best_move.is_none() {
-            if position.is_in_check() {
-                result.score = mated_in(0);
-            }
+            result.score = no_moves_score(&position, 0);
             return result;
         }
 
@@ -160,31 +164,32 @@ impl Searcher {
             return DRAW;
         }
 
-        let moves = legal_moves(position);
-        if moves.is_empty() {
-            return if position.is_in_check() {
-                mated_in(ply)
-            } else {
-                DRAW
-            };
-        }
         if depth == 0 {
-            return evaluate(position);
+            return if has_legal_move(position) {
+                evaluate(position)
+            } else {
+                no_moves_score(position, ply)
+            };
         }
 
         let hash = position.hash();
-        if ply > 0 {
-            if let Some(entry) = self.table.get(hash) {
-                if entry.is_decisive(depth, ply, alpha, beta) {
-                    return entry.score(ply);
-                }
+        let entry = self.table.get(hash);
+        if let Some(entry) = entry.filter(|_| ply > 0) {
+            if entry.is_decisive(depth, ply, alpha, beta) {
+                return entry.score(ply);
             }
         }
 
         let original_alpha = alpha;
         let mut best_score = -INFINITY;
         let mut best_move = None;
-        for m in moves.iter().copied() {
+        let moves = pseudo_legal_moves(position, MoveFilter::All);
+        let table_move = entry.and_then(|entry| entry.best_move);
+        for m in MovePicker::new(position, moves, table_move, &self.history, ply) {
+            if !is_legal(position, m) {
+                continue;
+            }
+
             let undo = position.make_move(m);
             let score = -self.negamax(position, depth - 1, ply + 1, -beta, -alpha);
             position.unmake_move(m, undo);
@@ -201,8 +206,14 @@ impl Searcher {
             }
             alpha = alpha.max(score);
             if alpha >= beta {
+                if !is_tactical(m) {
+                    self.history.add_success(position, m, depth, ply);
+                }
                 break;
             }
+        }
+        if best_move.is_none() {
+            return no_moves_score(position, ply);
         }
 
         let bound = if best_score <= original_alpha {
@@ -222,6 +233,15 @@ impl Searcher {
         if self.nodes % NODES_PER_TIME_CHECK == 0 {
             self.timer.update();
         }
+    }
+}
+
+/// The score when there are no legal moves.
+fn no_moves_score(position: &Position, ply: usize) -> Score {
+    if position.is_in_check() {
+        mated_in(ply)
+    } else {
+        DRAW
     }
 }
 
