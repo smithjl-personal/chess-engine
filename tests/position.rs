@@ -69,3 +69,33 @@ fn evaluation_is_symmetric() {
     let black_up = game_from_fen(&constants, "rnb1k3/pp6/8/8/3P4/8/8/4K3 w - - 0 1");
     assert_eq!(white_up.evaluate_board(), -black_up.evaluate_board());
 }
+
+#[test]
+fn invalid_fens_are_errors() {
+    let constants = Constants::new();
+    let invalid = [
+        ("", "empty"),
+        ("4k3/8/8/8/8/8/8 w - - 0 1", "7 rows"),
+        ("4k3/8/8/8/8/8/8/4K3/p7 w - - 0 1", "9 rows"),
+        (
+            "4k3/8/8/8/8/8/8/4K3p w - - 0 1",
+            "9 columns in the last row",
+        ),
+        ("4k3/8/8/8/8/8/8/8 w - - 0 1", "no white king"),
+        ("4k3/8/8/8/8/8/8/3KK3 w - - 0 1", "two white kings"),
+        ("P3k3/8/8/8/8/8/8/4K3 w - - 0 1", "pawn on the last rank"),
+    ];
+    for (fen, reason) in invalid {
+        let result = ChessGame::new(&constants).import_fen(fen);
+        assert!(result.is_err(), "Accepted a FEN with {reason}: {fen}");
+    }
+}
+
+#[test]
+fn impossible_castling_rights_are_ignored() {
+    let constants = Constants::new();
+    let game = game_from_fen(&constants, "4k3/8/8/8/8/8/8/K6R w KQkq - 0 1");
+    assert_eq!(game.export_fen(), "4k3/8/8/8/8/8/8/K6R w - -");
+    let game = game_from_fen(&constants, "4k3/8/8/8/8/8/8/4K2R w KQkq - 0 1");
+    assert_eq!(game.export_fen(), "4k3/8/8/8/8/8/8/4K2R w K -");
+}

@@ -116,7 +116,10 @@ async fn play_game(token: &str, game_id: &str, fen: &str) {
             is_bot_white = lichess_game.white.id == constants::LICHESS_BOT_USERNAME;
 
             // Import the FEN, let the rest below handle the rest. Game state is now set.
-            _ = game.import_fen(fen);
+            if let Err(e) = game.import_fen(fen) {
+                println!("Unable to import the FEN `{fen}`. Error: {e}");
+                break;
+            }
             game.set_legal_moves(None);
         } else if full_str.contains("\"type\":\"gameState\"") {
             println!("Handling game state...");

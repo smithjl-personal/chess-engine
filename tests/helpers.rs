@@ -21,3 +21,8 @@ fn test_str_coord_to_square() {
         );
     }
 }
+
+#[test]
+fn non_ascii_coord_is_an_error() {
+    assert!(str_coord_to_square("\u{e9}").is_err());
+}

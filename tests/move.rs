@@ -38,3 +38,11 @@ fn test_str_to_move() {
         "Parsed invalid move {move_str} when it should have failed."
     );
 }
+
+#[test]
+fn non_ascii_text_is_an_error() {
+    // Each of these has a length in bytes that looks valid.
+    for text in ["a\u{e9}b4", "\u{e9}\u{e9}", "e2e\u{e9}"] {
+        assert!(Move::str_to_move(text).is_err(), "Parsed `{text}`.");
+    }
+}

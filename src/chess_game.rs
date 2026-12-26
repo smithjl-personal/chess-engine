@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub const MATE_EVALUATION: i64 = 1_000_000;
 const MATE_THRESHOLD: i64 = MATE_EVALUATION - 10_000;
 
+const FIRST_AND_LAST_RANK: u64 = 0xFF00_0000_0000_00FF;
+
 // The most time to spend on one move.
 pub const MAX_MOVE_TIME: Duration = Duration::from_secs(5);
 
@@ -241,6 +243,13 @@ impl<'a> ChessGame<'a> {
         // Reset the zobrist hash.
         self.zobrist_hash = 0;
 
+        // Assume no one can castle, and that there is no en-passant target.
+        self.can_white_castle_long = false;
+        self.can_white_castle_short = false;
+        self.can_black_castle_long = false;
+        self.can_black_castle_short = false;
+        self.en_passant_target = None;
+
         // Trim the string.
         let trimmed_full_fen = fen.trim();
 
@@ -273,6 +282,11 @@ impl<'a> ChessGame<'a> {
 
                     x_pos += num_empties;
                     continue;
+                }
+
+                // Make sure we are still on the board.
+                if x_pos >= 8 || y_pos >= 8 {
+                    return Err("Board must have exactly 8 rows and 8 columns.".to_string());
                 }
 
                 // Place the piece on the board.
@@ -322,6 +336,20 @@ impl<'a> ChessGame<'a> {
             ));
         }
 
+        // The move generator relies on both kings being there, and pawns having a square ahead.
+        for color in [Color::White, Color::Black] {
+            let offset = color.piece_bitboard_offset();
+            let kings = self.piece_bitboards[offset + PieceType::King.bitboard_index()];
+            if count_bits(kings) != 1 {
+                return Err(format!("{:?} must have exactly 1 king.", color));
+            }
+
+            let pawns = self.piece_bitboards[offset + PieceType::Pawn.bitboard_index()];
+            if pawns & FIRST_AND_LAST_RANK != 0 {
+                return Err("Pawns cannot be on the first or last rank.".to_string());
+            }
+        }
+
         // Store whose turn it is to move.
         let whose_turn = match parts.next() {
             Some(s) => s,
@@ -347,28 +375,23 @@ impl<'a> ChessGame<'a> {
         let castling_rights_str = parts.next();
         match castling_rights_str {
             Some(s) => {
-                // Assume no one can castle.
-                self.can_white_castle_long = false;
-                self.can_white_castle_short = false;
-                self.can_black_castle_long = false;
-                self.can_black_castle_short = false;
-
-                // Update rights based on what we find in the string.
+                // Update rights based on what we find in the string. Rights are ignored if the king
+                // or rook is not on its starting square, since castling would corrupt the board.
                 for c in s.chars() {
                     match c {
-                        'K' => {
+                        'K' if self.is_ready_to_castle(Color::White, 60, 63) => {
                             self.can_white_castle_short = true;
                             self.zobrist_hash ^= self.bitboard_constants.zobrist_castling_rights[0];
                         }
-                        'Q' => {
+                        'Q' if self.is_ready_to_castle(Color::White, 60, 56) => {
                             self.can_white_castle_long = true;
                             self.zobrist_hash ^= self.bitboard_constants.zobrist_castling_rights[1];
                         }
-                        'k' => {
+                        'k' if self.is_ready_to_castle(Color::Black, 4, 7) => {
                             self.can_black_castle_short = true;
                             self.zobrist_hash ^= self.bitboard_constants.zobrist_castling_rights[2];
                         }
-                        'q' => {
+                        'q' if self.is_ready_to_castle(Color::Black, 4, 0) => {
                             self.can_black_castle_long = true;
                             self.zobrist_hash ^= self.bitboard_constants.zobrist_castling_rights[3];
                         }
@@ -397,6 +420,13 @@ impl<'a> ChessGame<'a> {
         };
 
         return Ok(());
+    }
+
+    fn is_ready_to_castle(&self, color: Color, king_square: usize, rook_square: usize) -> bool {
+        let offset = color.piece_bitboard_offset();
+        let kings = self.piece_bitboards[offset + PieceType::King.bitboard_index()];
+        let rooks = self.piece_bitboards[offset + PieceType::Rook.bitboard_index()];
+        return get_bit(kings, king_square) != 0 && get_bit(rooks, rook_square) != 0;
     }
 
     pub fn export_fen(&self) -> String {

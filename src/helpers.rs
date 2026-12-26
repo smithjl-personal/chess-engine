@@ -90,10 +90,10 @@ pub fn print_bitboard(bitboard: u64) {
 
 // Should this be an enum?
 pub fn str_coord_to_square(s: &str) -> Result<usize, String> {
-    if s.len() != 2 {
+    if !s.is_ascii() || s.len() != 2 {
         return Err(format!(
-            "Invalid input detected. Expected 2 chars. Got: `{}`.",
-            s.len()
+            "Invalid input detected. Expected 2 ASCII chars. Got: `{}`.",
+            s
         ));
     }
 
