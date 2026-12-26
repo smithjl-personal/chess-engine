@@ -132,3 +132,24 @@ fn mate_beats_the_fifty_move_rule() {
     let result = Searcher::new(1).search(&game(fen), &Limits::depth(3), |_, _| ());
     assert_eq!(result.score, MATE - 1);
 }
+
+#[test]
+fn wins_basic_endgames() {
+    for fen in [
+        "8/8/8/4k3/8/8/8/R3K3 w - - 0 1",
+        "8/8/8/4k3/8/8/8/1Q2K3 w - - 0 1",
+        "8/8/8/4K3/8/8/8/r3k3 b - - 0 1",
+    ] {
+        let mut game = game(fen);
+        let mut searcher = Searcher::new(16);
+        while game.outcome().is_none() {
+            let result = searcher.search(&game, &Limits::depth(7), |_, _| ());
+            game.play(result.best_move.unwrap());
+        }
+        assert_eq!(
+            game.outcome(),
+            Some(crate::game::Outcome::Checkmate),
+            "{fen}"
+        );
+    }
+}
