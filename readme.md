@@ -48,7 +48,4 @@ The engine supports UCI, so it works with programs like Cute Chess, Arena and En
 
 # Future improvements
 
--   Opening weakness. Skilled players can get an advantage out of the opening. Add an opening book?
--   Look at pawn structure, king safety and mobility in the evaluation.
--   Skip more useless work in the search, with null move pruning and late move reductions.
--   Think during the opponent's turn.
+See [the roadmap](ROADMAP.md) for ideas to make the engine stronger, what each of them is worth, and how to test them.
