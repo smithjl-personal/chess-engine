@@ -14,7 +14,7 @@ pub use score::{plies_to_mate, Score, DRAW, INFINITY, MATE, MAX_PLY};
 use crate::board::Position;
 use crate::eval::evaluate;
 use crate::game::Game;
-use crate::movegen::{has_legal_move, is_legal, legal_moves, pseudo_legal_moves, MoveFilter};
+use crate::movegen::{is_legal, legal_moves, pseudo_legal_moves, MoveFilter};
 use crate::moves::Move;
 use limits::Timer;
 use ordering::{is_tactical, MovePicker, QuietHistory};
@@ -159,17 +159,13 @@ impl Searcher {
         mut alpha: Score,
         beta: Score,
     ) -> Score {
+        if depth == 0 {
+            return self.quiescence(position, ply, alpha, beta);
+        }
+
         self.count_node();
         if self.timer.is_stopped() {
             return DRAW;
-        }
-
-        if depth == 0 {
-            return if has_legal_move(position) {
-                evaluate(position)
-            } else {
-                no_moves_score(position, ply)
-            };
         }
 
         let hash = position.hash();
@@ -225,6 +221,64 @@ impl Searcher {
         };
         self.table
             .store(hash, ply, depth, best_score, bound, best_move);
+        best_score
+    }
+
+    /// Continues the search with only captures and queen promotions, until the position is quiet.
+    /// Otherwise we could stop right after winning a pawn, and not see that it costs a queen.
+    fn quiescence(
+        &mut self,
+        position: &mut Position,
+        ply: usize,
+        mut alpha: Score,
+        beta: Score,
+    ) -> Score {
+        self.count_node();
+        if self.timer.is_stopped() {
+            return DRAW;
+        }
+        if ply >= MAX_PLY - 1 {
+            return evaluate(position);
+        }
+
+        // Nobody is forced to capture, so the current evaluation is the least we can get. But that
+        // is not true in check, so then look at every way out.
+        let is_in_check = position.is_in_check();
+        let mut best_score = -INFINITY;
+        let mut filter = MoveFilter::All;
+        if !is_in_check {
+            best_score = evaluate(position);
+            alpha = alpha.max(best_score);
+            if alpha >= beta {
+                return best_score;
+            }
+            filter = MoveFilter::Tactical;
+        }
+
+        let moves = pseudo_legal_moves(position, filter);
+        for m in MovePicker::new(position, moves, None, &self.history, ply) {
+            if !is_legal(position, m) {
+                continue;
+            }
+
+            let undo = position.make_move(m);
+            let score = -self.quiescence(position, ply + 1, -beta, -alpha);
+            position.unmake_move(m, undo);
+            if self.timer.is_stopped() {
+                return DRAW;
+            }
+
+            best_score = best_score.max(score);
+            alpha = alpha.max(score);
+            if alpha >= beta {
+                break;
+            }
+        }
+
+        if best_score == -INFINITY {
+            // In check without any legal moves.
+            return mated_in(ply);
+        }
         best_score
     }
 

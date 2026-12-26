@@ -103,3 +103,11 @@ fn no_move_when_the_game_is_over() {
     assert_eq!(result.best_move, None);
     assert_eq!(result.score, -MATE);
 }
+
+#[test]
+fn does_not_stop_in_the_middle_of_an_exchange() {
+    // The queen can take a protected pawn, which only looks good at first sight.
+    let fen = "4k3/2p5/3p4/8/8/8/3Q4/4K3 w - - 0 1";
+    let result = Searcher::new(1).search(&game(fen), &Limits::depth(1), |_, _| ());
+    assert_ne!(result.best_move.unwrap().to_string(), "d2d6");
+}
