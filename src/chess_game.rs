@@ -2249,6 +2249,10 @@ impl<'a> ChessGame<'a> {
     pub fn minimax(&mut self, depth: u32, mut alpha: i64, mut beta: i64) -> (i64, Option<Move>) {
         self.debug_minimax_calls += 1;
 
+        // The window shrinks during the search, but the result is a bound relative to the original.
+        let original_alpha = alpha;
+        let original_beta = beta;
+
         let zobrist_hash_index = self.zobrist_hash % 10_000;
 
         if self.transposition_table.contains_key(&zobrist_hash_index) {
@@ -2263,12 +2267,12 @@ impl<'a> ChessGame<'a> {
                         return (entry.evaluation, entry.best_move);
                     }
                     TranspositionTableNodeType::LowerBound => {
-                        if entry.evaluation > alpha {
+                        if entry.evaluation >= beta {
                             return (entry.evaluation, entry.best_move);
                         }
                     }
                     TranspositionTableNodeType::UpperBound => {
-                        if entry.evaluation < beta {
+                        if entry.evaluation <= alpha {
                             return (entry.evaluation, entry.best_move);
                         }
                     }
@@ -2360,9 +2364,9 @@ impl<'a> ChessGame<'a> {
 
         // Find out transposition table node type.
         let node: TranspositionTableNodeType;
-        if best_evaluation <= alpha {
+        if best_evaluation <= original_alpha {
             node = TranspositionTableNodeType::UpperBound;
-        } else if best_evaluation >= beta {
+        } else if best_evaluation >= original_beta {
             node = TranspositionTableNodeType::LowerBound;
         } else {
             node = TranspositionTableNodeType::Exact;
