@@ -1,0 +1,204 @@
+//! Finding the best move, with an iteratively deepening alpha-beta search.
+//!
+//! This uses the "negamax" form: every score is from the point of view of the side to move, so a
+//! score for the opponent only needs to be negated.
+
+mod limits;
+mod score;
+mod table;
+
+pub use limits::{Clock, Limits};
+pub use score::{plies_to_mate, Score, DRAW, INFINITY, MATE, MAX_PLY};
+
+use crate::board::Position;
+use crate::eval::evaluate;
+use crate::game::Game;
+use crate::movegen::legal_moves;
+use crate::moves::Move;
+use limits::Timer;
+use score::mated_in;
+use std::time::{Duration, Instant};
+use table::{Bound, TranspositionTable};
+
+pub const DEFAULT_HASH_MEGABYTES: usize = 64;
+
+/// Looking at the clock takes a while, so only do it once per this many positions.
+const NODES_PER_TIME_CHECK: u64 = 1024;
+
+/// The outcome of a search, also reported after each completed depth.
+#[derive(Clone, Debug)]
+pub struct SearchResult {
+    /// `None` if there are no legal moves.
+    pub best_move: Option<Move>,
+    pub score: Score,
+    /// The last depth that was completed.
+    pub depth: u8,
+    pub nodes: u64,
+    pub time: Duration,
+}
+
+/// Holds everything that is worth keeping between the moves of a game.
+pub struct Searcher {
+    table: TranspositionTable,
+    timer: Timer,
+    nodes: u64,
+    /// The best move so far at the current depth.
+    root_best: Option<(Move, Score)>,
+}
+
+impl Searcher {
+    pub fn new(hash_megabytes: usize) -> Self {
+        Searcher {
+            table: TranspositionTable::new(hash_megabytes),
+            timer: Timer::start(&Limits::default()),
+            nodes: 0,
+            root_best: None,
+        }
+    }
+
+    /// Forgets everything, for when a new game starts.
+    pub fn clear(&mut self) {
+        self.table.clear();
+    }
+
+    /// How full the transposition table is, in thousandths.
+    pub fn hash_permille(&self) -> usize {
+        self.table.permille_used()
+    }
+
+    /// Searches deeper and deeper until a limit is reached. There is always a best move if there
+    /// are legal moves, even without any time.
+    pub fn search(
+        &mut self,
+        game: &Game,
+        limits: &Limits,
+        mut on_depth: impl FnMut(&Self, &SearchResult),
+    ) -> SearchResult {
+        let start = Instant::now();
+        self.timer = Timer::start(limits);
+        self.nodes = 0;
+        self.table.start_new_search();
+
+        let mut position = game.position().clone();
+        let mut result = SearchResult {
+            best_move: legal_moves(&position).first().copied(),
+            score: DRAW,
+            depth: 0,
+            nodes: 0,
+            time: Duration::ZERO,
+        };
+        if result.best_move.is_none() {
+            if position.is_in_check() {
+                result.score = mated_in(0);
+            }
+            return result;
+        }
+
+        let max_depth = limits.depth.unwrap_or(MAX_PLY as u8 / 2);
+        for depth in 1..=max_depth {
+            self.root_best = None;
+            self.negamax(&mut position, depth, 0, -INFINITY, INFINITY);
+
+            // Even an unfinished depth is useful, because it starts with the previous best move.
+            if let Some((best_move, score)) = self.root_best {
+                result.best_move = Some(best_move);
+                result.score = score;
+            }
+            result.nodes = self.nodes;
+            result.time = start.elapsed();
+            if self.timer.is_stopped() {
+                break;
+            }
+            result.depth = depth;
+            on_depth(self, &result);
+
+            // Searching deeper cannot improve a mate that is within the depth we already searched.
+            if plies_to_mate(result.score).is_some_and(|plies| plies.abs() <= depth as i32) {
+                break;
+            }
+        }
+        result
+    }
+
+    /// Returns the score of the position. If it is outside of the window between `alpha` and
+    /// `beta`, then it is only a bound.
+    fn negamax(
+        &mut self,
+        position: &mut Position,
+        depth: u8,
+        ply: usize,
+        mut alpha: Score,
+        beta: Score,
+    ) -> Score {
+        self.count_node();
+        if self.timer.is_stopped() {
+            return DRAW;
+        }
+
+        let moves = legal_moves(position);
+        if moves.is_empty() {
+            return if position.is_in_check() {
+                mated_in(ply)
+            } else {
+                DRAW
+            };
+        }
+        if depth == 0 {
+            return evaluate(position);
+        }
+
+        let hash = position.hash();
+        if ply > 0 {
+            if let Some(entry) = self.table.get(hash) {
+                if entry.is_decisive(depth, ply, alpha, beta) {
+                    return entry.score(ply);
+                }
+            }
+        }
+
+        let original_alpha = alpha;
+        let mut best_score = -INFINITY;
+        let mut best_move = None;
+        for m in moves.iter().copied() {
+            let undo = position.make_move(m);
+            let score = -self.negamax(position, depth - 1, ply + 1, -beta, -alpha);
+            position.unmake_move(m, undo);
+            if self.timer.is_stopped() {
+                return DRAW;
+            }
+
+            if score > best_score {
+                best_score = score;
+                best_move = Some(m);
+                if ply == 0 {
+                    self.root_best = Some((m, score));
+                }
+            }
+            alpha = alpha.max(score);
+            if alpha >= beta {
+                break;
+            }
+        }
+
+        let bound = if best_score <= original_alpha {
+            Bound::Upper
+        } else if best_score >= beta {
+            Bound::Lower
+        } else {
+            Bound::Exact
+        };
+        self.table
+            .store(hash, ply, depth, best_score, bound, best_move);
+        best_score
+    }
+
+    fn count_node(&mut self) {
+        self.nodes += 1;
+        if self.nodes % NODES_PER_TIME_CHECK == 0 {
+            self.timer.update();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
