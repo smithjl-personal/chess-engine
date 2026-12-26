@@ -37,6 +37,12 @@ pub struct SearchResult {
     pub time: Duration,
 }
 
+impl SearchResult {
+    pub fn nodes_per_second(&self) -> u64 {
+        (self.nodes as f64 / self.time.as_secs_f64().max(1e-6)) as u64
+    }
+}
+
 /// Holds everything that is worth keeping between the moves of a game.
 pub struct Searcher {
     table: TranspositionTable,
@@ -59,6 +65,25 @@ impl Searcher {
     /// Forgets everything, for when a new game starts.
     pub fn clear(&mut self) {
         self.table.clear();
+    }
+
+    /// The moves that both sides are expected to play, starting with the given move.
+    pub fn expected_line(&self, position: &Position, first: Move, depth: u8) -> Vec<Move> {
+        let mut position = position.clone();
+        let mut line = vec![first];
+        position.make_move(first);
+        while line.len() < depth as usize {
+            // The entry could be of another position with the same hash, so check the move.
+            let next = self
+                .table
+                .get(position.hash())
+                .and_then(|entry| entry.best_move)
+                .filter(|m| legal_moves(&position).contains(m));
+            let Some(m) = next else { break };
+            line.push(m);
+            position.make_move(m);
+        }
+        line
     }
 
     /// How full the transposition table is, in thousandths.
