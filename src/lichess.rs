@@ -17,9 +17,7 @@ pub async fn main() -> Result<(), String> {
     };
 
     println!("Calling run function for Lichess Bot...");
-    run(&lichess_auth_token).await;
-
-    return Ok(());
+    return run(&lichess_auth_token).await;
 }
 
 // Decides how long to think, based on what is left on our clock.
@@ -226,7 +224,7 @@ async fn make_move(token: &str, game_id: &str, r#move: &str) -> Result<(), Strin
     return Ok(());
 }
 
-async fn run(token: &str) {
+async fn run(token: &str) -> Result<(), String> {
     let lichess_event_url = "https://lichess.org/api/stream/event";
     let client: reqwest::Client = reqwest::Client::new();
     let response_result: Result<reqwest::Response, reqwest::Error> = client
@@ -237,11 +235,16 @@ async fn run(token: &str) {
 
     let mut response = match response_result {
         Ok(r) => r,
-        Err(e) => {
-            print!("Error: {}", e);
-            return;
-        }
+        Err(e) => return Err(format!("Unable to connect to Lichess. Detail: {e}")),
     };
+
+    // For example, this happens when the token is invalid.
+    if !response.status().is_success() {
+        return Err(format!(
+            "Lichess refused the connection, check your token. Status: {}.",
+            response.status()
+        ));
+    }
 
     // The API will stream us data.
     while let Some(chunk) = response.chunk().await.unwrap() {
@@ -325,6 +328,8 @@ async fn run(token: &str) {
             continue;
         }
     }
+
+    return Ok(());
 }
 
 async fn accept_challenge(token: &str, game_id: &str) -> Result<(), String> {
