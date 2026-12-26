@@ -1,6 +1,8 @@
 pub mod castle_sides;
 pub mod chess_game;
 pub mod color;
+// Keep the hand-aligned tables as they are.
+#[rustfmt::skip]
 pub mod constants;
 pub mod helpers;
 pub mod lichess;

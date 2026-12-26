@@ -8,6 +8,49 @@ use crate::runtime_calculated_constants::Constants;
 use crate::transposition_table_entry::{TranspositionTableEntry, TranspositionTableNodeType};
 use std::collections::HashMap;
 use std::io;
+use std::time::{Duration, Instant};
+
+// Being mated right now. A mate further away is worth one less per ply, so that faster mates are
+// preferred. Regular evaluations are nowhere near this large.
+pub const MATE_EVALUATION: i64 = 1_000_000;
+const MATE_THRESHOLD: i64 = MATE_EVALUATION - 10_000;
+
+const FIRST_AND_LAST_RANK: u64 = 0xFF00_0000_0000_00FF;
+
+// The most time to spend on one move.
+pub const MAX_MOVE_TIME: Duration = Duration::from_secs(5);
+
+// Tiny endgames can be searched to any depth instantly, so there has to be a limit.
+const MAX_SEARCH_DEPTH: u32 = 64;
+
+fn mated_evaluation(is_white_mated: bool, ply: u32) -> i64 {
+    let evaluation = MATE_EVALUATION - ply as i64;
+    return if is_white_mated {
+        -evaluation
+    } else {
+        evaluation
+    };
+}
+
+// The same position can be reached at different plies. So in the transposition table, mates are
+// stored as the distance from that position; instead of the distance from the root.
+fn evaluation_to_table(evaluation: i64, ply: u32) -> i64 {
+    if evaluation > MATE_THRESHOLD {
+        return evaluation + ply as i64;
+    } else if evaluation < -MATE_THRESHOLD {
+        return evaluation - ply as i64;
+    }
+    return evaluation;
+}
+
+fn evaluation_from_table(evaluation: i64, ply: u32) -> i64 {
+    if evaluation > MATE_THRESHOLD {
+        return evaluation - ply as i64;
+    } else if evaluation < -MATE_THRESHOLD {
+        return evaluation + ply as i64;
+    }
+    return evaluation;
+}
 
 // TODO: Research more on lifetime stuff.
 #[derive(Clone)]
@@ -49,6 +92,10 @@ pub struct ChessGame<'a> {
 
     pub legal_moves: Vec<Move>,
 
+    // Set while searching with a time limit.
+    search_deadline: Option<Instant>,
+    search_stopped: bool,
+
     pub debug_minimax_calls: u64,
     pub debug_mimimax_moves_made: Vec<Move>,
 }
@@ -73,6 +120,9 @@ impl<'a> ChessGame<'a> {
             occupancy_bitboards: [0; 3],
 
             legal_moves: vec![],
+
+            search_deadline: None,
+            search_stopped: false,
 
             debug_minimax_calls: 0,
             debug_mimimax_moves_made: vec![],
@@ -193,6 +243,13 @@ impl<'a> ChessGame<'a> {
         // Reset the zobrist hash.
         self.zobrist_hash = 0;
 
+        // Assume no one can castle, and that there is no en-passant target.
+        self.can_white_castle_long = false;
+        self.can_white_castle_short = false;
+        self.can_black_castle_long = false;
+        self.can_black_castle_short = false;
+        self.en_passant_target = None;
+
         // Trim the string.
         let trimmed_full_fen = fen.trim();
 
@@ -225,6 +282,11 @@ impl<'a> ChessGame<'a> {
 
                     x_pos += num_empties;
                     continue;
+                }
+
+                // Make sure we are still on the board.
+                if x_pos >= 8 || y_pos >= 8 {
+                    return Err("Board must have exactly 8 rows and 8 columns.".to_string());
                 }
 
                 // Place the piece on the board.
@@ -274,6 +336,20 @@ impl<'a> ChessGame<'a> {
             ));
         }
 
+        // The move generator relies on both kings being there, and pawns having a square ahead.
+        for color in [Color::White, Color::Black] {
+            let offset = color.piece_bitboard_offset();
+            let kings = self.piece_bitboards[offset + PieceType::King.bitboard_index()];
+            if count_bits(kings) != 1 {
+                return Err(format!("{:?} must have exactly 1 king.", color));
+            }
+
+            let pawns = self.piece_bitboards[offset + PieceType::Pawn.bitboard_index()];
+            if pawns & FIRST_AND_LAST_RANK != 0 {
+                return Err("Pawns cannot be on the first or last rank.".to_string());
+            }
+        }
+
         // Store whose turn it is to move.
         let whose_turn = match parts.next() {
             Some(s) => s,
@@ -299,28 +375,23 @@ impl<'a> ChessGame<'a> {
         let castling_rights_str = parts.next();
         match castling_rights_str {
             Some(s) => {
-                // Assume no one can castle.
-                self.can_white_castle_long = false;
-                self.can_white_castle_short = false;
-                self.can_black_castle_long = false;
-                self.can_black_castle_short = false;
-
-                // Update rights based on what we find in the string.
+                // Update rights based on what we find in the string. Rights are ignored if the king
+                // or rook is not on its starting square, since castling would corrupt the board.
                 for c in s.chars() {
                     match c {
-                        'K' => {
+                        'K' if self.is_ready_to_castle(Color::White, 60, 63) => {
                             self.can_white_castle_short = true;
                             self.zobrist_hash ^= self.bitboard_constants.zobrist_castling_rights[0];
                         }
-                        'Q' => {
+                        'Q' if self.is_ready_to_castle(Color::White, 60, 56) => {
                             self.can_white_castle_long = true;
                             self.zobrist_hash ^= self.bitboard_constants.zobrist_castling_rights[1];
                         }
-                        'k' => {
+                        'k' if self.is_ready_to_castle(Color::Black, 4, 7) => {
                             self.can_black_castle_short = true;
                             self.zobrist_hash ^= self.bitboard_constants.zobrist_castling_rights[2];
                         }
-                        'q' => {
+                        'q' if self.is_ready_to_castle(Color::Black, 4, 0) => {
                             self.can_black_castle_long = true;
                             self.zobrist_hash ^= self.bitboard_constants.zobrist_castling_rights[3];
                         }
@@ -349,6 +420,13 @@ impl<'a> ChessGame<'a> {
         };
 
         return Ok(());
+    }
+
+    fn is_ready_to_castle(&self, color: Color, king_square: usize, rook_square: usize) -> bool {
+        let offset = color.piece_bitboard_offset();
+        let kings = self.piece_bitboards[offset + PieceType::King.bitboard_index()];
+        let rooks = self.piece_bitboards[offset + PieceType::Rook.bitboard_index()];
+        return get_bit(kings, king_square) != 0 && get_bit(rooks, rook_square) != 0;
     }
 
     pub fn export_fen(&self) -> String {
@@ -1733,8 +1811,11 @@ impl<'a> ChessGame<'a> {
             attacks = pop_bit(attacks, target_square);
         }
 
-        // Castling
-        if can_castle_short {
+        // Castling is not allowed while in check.
+        let is_in_check = (can_castle_short || can_castle_long)
+            && self.is_square_attacked(source_square, their_color);
+
+        if can_castle_short && !is_in_check {
             // 1. Make sure squares are empty.
             let squares_should_be_empty =
                 set_bit(0, king_starting_square + 1) | set_bit(0, king_starting_square + 2);
@@ -1767,7 +1848,7 @@ impl<'a> ChessGame<'a> {
             }
         }
 
-        if can_castle_long {
+        if can_castle_long && !is_in_check {
             // 1. Make sure squares are empty.
             let squares_should_be_empty = set_bit(0, king_starting_square - 1)
                 | set_bit(0, king_starting_square - 2)
@@ -2174,7 +2255,7 @@ impl<'a> ChessGame<'a> {
             }
 
             // Let the bot make a move.
-            let bot_move = self.get_bot_move();
+            let bot_move = self.get_bot_move(MAX_MOVE_TIME);
             println!("Bot is playing {}", bot_move.move_to_str());
             self.make_move(&bot_move, true);
 
@@ -2186,65 +2267,84 @@ impl<'a> ChessGame<'a> {
         }
     }
 
-    pub fn get_bot_move(&mut self) -> Move {
+    pub fn get_bot_move(&mut self, time_budget: Duration) -> Move {
         if self.legal_moves.len() == 0 {
             panic!("Something has gone wrong, called get_bot_move when no legal moves were available...");
         }
 
         //let (evaluation, best_move) = self.minimax(4, std::i64::MIN, std::i64::MAX);
-        let (evaluation, best_move) = self.iterative_deepening_minimax();
+        let (_, best_move) = self.iterative_deepening_minimax(time_budget);
 
         return best_move.unwrap();
     }
 
-    pub fn get_bot_move_debug(&mut self) -> Move {
+    pub fn get_bot_move_debug(&mut self, time_budget: Duration) -> Move {
         if self.legal_moves.len() == 0 {
             panic!("Something has gone wrong, called get_bot_move when no legal moves were available...");
         }
 
-        let (evaluation, best_move) = self.iterative_deepening_minimax();
+        let (evaluation, best_move) = self.iterative_deepening_minimax(time_budget);
 
         println!("Best move evaluation {evaluation}");
 
         return best_move.unwrap();
     }
 
-    pub fn iterative_deepening_minimax(&mut self) -> (i64, Option<Move>) {
-        let start_time = std::time::SystemTime::now();
-        let mut best_evaluation: i64 = 0;
-        let mut best_move: Option<Move> = None;
-        let mut search_depth = 1;
+    // Searches deeper and deeper until the time is up. The first depth always completes, so there
+    // is a best move whenever there are legal moves.
+    pub fn iterative_deepening_minimax(&mut self, time_budget: Duration) -> (i64, Option<Move>) {
+        let deadline = Instant::now() + time_budget;
+        let (mut best_evaluation, mut best_move) = self.minimax(1, std::i64::MIN, std::i64::MAX);
 
-        // Iteratively deepen...
-        loop {
-            //println!("Currently searching depth {search_depth}");
-
-            // Search at the current depth.
-            (best_evaluation, best_move) = self.minimax(search_depth, std::i64::MIN, std::i64::MAX);
-
-            // See how long that last operation took. If it was too long, stop the search.
-            let time_spent_ms = std::time::SystemTime::now()
-                .duration_since(start_time)
-                .expect("Time went back?")
-                .as_millis();
-            if time_spent_ms >= 5_000 {
+        self.search_deadline = Some(deadline);
+        for search_depth in 2..=MAX_SEARCH_DEPTH {
+            // Searching deeper cannot improve a mate that is within the depth we already searched.
+            let plies_to_mate = MATE_EVALUATION - best_evaluation.abs();
+            if plies_to_mate < search_depth as i64 {
                 break;
             }
 
-            //println!("Currently spent {time_spent_ms}ms");
+            let (evaluation, found_move) =
+                self.search(search_depth, 0, std::i64::MIN, std::i64::MAX);
 
-            // Otherwise, increase our depth and continue!
-            search_depth += 1;
+            // Ran out of time, keep the result of the last completed depth.
+            if self.search_stopped {
+                break;
+            }
+            (best_evaluation, best_move) = (evaluation, found_move);
         }
-
-        //println!("This search reached depth {search_depth}");
+        self.search_deadline = None;
+        self.search_stopped = false;
 
         // Return the best moves we found.
         return (best_evaluation, best_move);
     }
 
-    pub fn minimax(&mut self, depth: u32, mut alpha: i64, mut beta: i64) -> (i64, Option<Move>) {
+    pub fn minimax(&mut self, depth: u32, alpha: i64, beta: i64) -> (i64, Option<Move>) {
+        return self.search(depth, 0, alpha, beta);
+    }
+
+    // `ply` is the number of moves made since the root of the search.
+    fn search(
+        &mut self,
+        depth: u32,
+        ply: u32,
+        mut alpha: i64,
+        mut beta: i64,
+    ) -> (i64, Option<Move>) {
         self.debug_minimax_calls += 1;
+
+        // Out of time, every caller will discard this result.
+        if let Some(deadline) = self.search_deadline {
+            if self.search_stopped || Instant::now() >= deadline {
+                self.search_stopped = true;
+                return (0, None);
+            }
+        }
+
+        // The window shrinks during the search, but the result is a bound relative to the original.
+        let original_alpha = alpha;
+        let original_beta = beta;
 
         let zobrist_hash_index = self.zobrist_hash % 10_000;
 
@@ -2255,18 +2355,19 @@ impl<'a> ChessGame<'a> {
                 .expect("Guard clause filters this.");
             if entry.depth >= depth && self.zobrist_hash == entry.zobrist_hash {
                 //println!("{}Cache hit at good depth!", debug_depth_to_tabs(depth));
+                let evaluation = evaluation_from_table(entry.evaluation, ply);
                 match entry.node_type {
                     TranspositionTableNodeType::Exact => {
-                        return (entry.evaluation, entry.best_move);
+                        return (evaluation, entry.best_move);
                     }
                     TranspositionTableNodeType::LowerBound => {
-                        if entry.evaluation > alpha {
-                            return (entry.evaluation, entry.best_move);
+                        if evaluation >= beta {
+                            return (evaluation, entry.best_move);
                         }
                     }
                     TranspositionTableNodeType::UpperBound => {
-                        if entry.evaluation < beta {
-                            return (entry.evaluation, entry.best_move);
+                        if evaluation <= alpha {
+                            return (evaluation, entry.best_move);
                         }
                     }
                 }
@@ -2276,13 +2377,13 @@ impl<'a> ChessGame<'a> {
         if self.legal_moves.len() == 0 {
             if self.white_to_move {
                 if self.is_king_attacked(&Color::White) {
-                    return (std::i64::MIN, None);
+                    return (mated_evaluation(true, ply), None);
                 } else {
                     return (0, None);
                 }
             } else {
                 if self.is_king_attacked(&Color::Black) {
-                    return (std::i64::MAX, None);
+                    return (mated_evaluation(false, ply), None);
                 } else {
                     return (0, None);
                 }
@@ -2307,7 +2408,11 @@ impl<'a> ChessGame<'a> {
                 self.make_move(legal_move, true);
 
                 // Get the evaluation of that position.
-                (temp_evaluation, _) = self.minimax(depth - 1, alpha, beta);
+                (temp_evaluation, _) = self.search(depth - 1, ply + 1, alpha, beta);
+                self.unmake_move(legal_move);
+                if self.search_stopped {
+                    break;
+                }
 
                 // See if it's better.
                 if temp_evaluation > best_evaluation {
@@ -2317,12 +2422,10 @@ impl<'a> ChessGame<'a> {
 
                 // Prune.
                 if best_evaluation > beta {
-                    self.unmake_move(legal_move);
                     break;
                 }
 
-                // Undo the move, track alpha.
-                self.unmake_move(legal_move);
+                // Track alpha.
                 alpha = i64::max(alpha, best_evaluation);
             }
         } else {
@@ -2332,7 +2435,11 @@ impl<'a> ChessGame<'a> {
                 self.make_move(legal_move, true);
 
                 // Get the evaluation of that position.
-                (temp_evaluation, _) = self.minimax(depth - 1, alpha, beta);
+                (temp_evaluation, _) = self.search(depth - 1, ply + 1, alpha, beta);
+                self.unmake_move(legal_move);
+                if self.search_stopped {
+                    break;
+                }
 
                 // See if it's better.
                 if temp_evaluation < best_evaluation {
@@ -2342,12 +2449,10 @@ impl<'a> ChessGame<'a> {
 
                 // Prune.
                 if best_evaluation < alpha {
-                    self.unmake_move(legal_move);
                     break;
                 }
 
-                // Undo the move, track beta.
-                self.unmake_move(legal_move);
+                // Track beta.
                 beta = i64::min(beta, best_evaluation);
             }
         }
@@ -2355,11 +2460,16 @@ impl<'a> ChessGame<'a> {
         // Restore legal moves before exiting.
         self.set_legal_moves(Some(temp_legal_move_clone));
 
+        // The result is incomplete, so do not store it.
+        if self.search_stopped {
+            return (0, None);
+        }
+
         // Find out transposition table node type.
         let node: TranspositionTableNodeType;
-        if best_evaluation <= alpha {
+        if best_evaluation <= original_alpha {
             node = TranspositionTableNodeType::UpperBound;
-        } else if best_evaluation >= beta {
+        } else if best_evaluation >= original_beta {
             node = TranspositionTableNodeType::LowerBound;
         } else {
             node = TranspositionTableNodeType::Exact;
@@ -2374,7 +2484,7 @@ impl<'a> ChessGame<'a> {
                 best_move: best_move,
                 depth: depth,
                 node_type: node,
-                evaluation: best_evaluation,
+                evaluation: evaluation_to_table(best_evaluation, ply),
                 age: time
                     .duration_since(std::time::UNIX_EPOCH)
                     .expect("Time went back?")
@@ -2398,13 +2508,13 @@ impl<'a> ChessGame<'a> {
         if self.legal_moves.len() == 0 {
             if self.white_to_move {
                 if self.is_king_attacked(&Color::White) {
-                    return (std::i64::MIN, None);
+                    return (mated_evaluation(true, 0), None);
                 } else {
                     return (0, None);
                 }
             } else {
                 if self.is_king_attacked(&Color::Black) {
-                    return (std::i64::MAX, None);
+                    return (mated_evaluation(false, 0), None);
                 } else {
                     return (0, None);
                 }
@@ -2432,7 +2542,7 @@ impl<'a> ChessGame<'a> {
                 self.debug_mimimax_moves_made.push(*legal_move);
 
                 // Get the evaluation of that position.
-                (temp_evaluation, _) = self.minimax(depth - 1, alpha, beta);
+                (temp_evaluation, _) = self.search(depth - 1, 1, alpha, beta);
 
                 // See if it's better.
                 if temp_evaluation > best_evaluation {
@@ -2468,7 +2578,7 @@ impl<'a> ChessGame<'a> {
                 self.debug_mimimax_moves_made.push(*legal_move);
 
                 // Get the evaluation of that position.
-                (temp_evaluation, _) = self.minimax(depth - 1, alpha, beta);
+                (temp_evaluation, _) = self.search(depth - 1, 1, alpha, beta);
 
                 // See if it's better.
                 if temp_evaluation < best_evaluation {

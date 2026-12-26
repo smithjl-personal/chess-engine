@@ -1,9 +1,13 @@
 use chess_engine::lichess;
+use std::process::ExitCode;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     // Lichess bot.
-    let _ = lichess::main().await;
+    if let Err(e) = lichess::main().await {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
 
     // Testing iterative deepening.
     // let c = runtime_calculated_constants::Constants::new();
@@ -20,4 +24,6 @@ async fn main() {
     // println!("The best move we found was {} at eval {}.", best_move.unwrap().move_to_str(), best_eval);
 
     // new_game.print_debug_game_state_str();
+
+    return ExitCode::SUCCESS;
 }

@@ -65,10 +65,10 @@ impl Move {
     }
 
     pub fn str_to_move(text: &str) -> Result<Move, String> {
-        if text.len() != 4 && text.len() != 5 {
+        if !text.is_ascii() || (text.len() != 4 && text.len() != 5) {
             return Err(format!(
-                "Invalid input detected. Expected 4 or 5 chars. Got: `{}`.",
-                text.len()
+                "Invalid input detected. Expected 4 or 5 ASCII chars. Got: `{}`.",
+                text
             ));
         }
 

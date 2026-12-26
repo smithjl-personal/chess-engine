@@ -90,10 +90,10 @@ pub fn print_bitboard(bitboard: u64) {
 
 // Should this be an enum?
 pub fn str_coord_to_square(s: &str) -> Result<usize, String> {
-    if s.len() != 2 {
+    if !s.is_ascii() || s.len() != 2 {
         return Err(format!(
-            "Invalid input detected. Expected 2 chars. Got: `{}`.",
-            s.len()
+            "Invalid input detected. Expected 2 ASCII chars. Got: `{}`.",
+            s
         ));
     }
 
@@ -104,7 +104,10 @@ pub fn str_coord_to_square(s: &str) -> Result<usize, String> {
     // Attempt conversion for file letter.
     let (file, overflowed) = (file_str as usize).overflowing_sub('a' as usize);
     if file >= 8 || overflowed {
-        return Err(format!("Invalid file letter: `{}`, should be between `a` and `h`.", file_str));
+        return Err(format!(
+            "Invalid file letter: `{}`, should be between `a` and `h`.",
+            file_str
+        ));
     }
 
     let rank: usize = match rank_str.to_digit(10) {

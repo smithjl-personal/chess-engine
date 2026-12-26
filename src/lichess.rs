@@ -3,6 +3,7 @@ use crate::{chess_game, constants, lichess_structs, runtime_calculated_constants
 use core::str;
 use std::collections::HashMap;
 use std::env;
+use std::time::Duration;
 
 pub async fn main() -> Result<(), String> {
     // Try to get the bearer auth token.
@@ -16,9 +17,16 @@ pub async fn main() -> Result<(), String> {
     };
 
     println!("Calling run function for Lichess Bot...");
-    run(&lichess_auth_token).await;
+    return run(&lichess_auth_token).await;
+}
 
-    return Ok(());
+// Decides how long to think, based on what is left on our clock.
+pub fn move_time_budget(remaining_ms: u32, increment_ms: u32) -> Duration {
+    let budget_ms = remaining_ms / 30 + increment_ms / 2;
+
+    // Never use a big part of the remaining time on one move, there is network delay as well.
+    let budget = Duration::from_millis(budget_ms.min(remaining_ms / 4) as u64);
+    return budget.min(chess_game::MAX_MOVE_TIME);
 }
 
 async fn play_game(token: &str, game_id: &str, fen: &str) {
@@ -106,7 +114,10 @@ async fn play_game(token: &str, game_id: &str, fen: &str) {
             is_bot_white = lichess_game.white.id == constants::LICHESS_BOT_USERNAME;
 
             // Import the FEN, let the rest below handle the rest. Game state is now set.
-            _ = game.import_fen(fen);
+            if let Err(e) = game.import_fen(fen) {
+                println!("Unable to import the FEN `{fen}`. Error: {e}");
+                break;
+            }
             game.set_legal_moves(None);
         } else if full_str.contains("\"type\":\"gameState\"") {
             println!("Handling game state...");
@@ -167,7 +178,12 @@ async fn play_game(token: &str, game_id: &str, fen: &str) {
         }
 
         // We know it is our turn. Run minimax to find a good move.
-        let bot_move = game.get_bot_move();
+        let (remaining_ms, increment_ms) = if is_bot_white {
+            (lichess_game.state.wtime, lichess_game.state.winc)
+        } else {
+            (lichess_game.state.btime, lichess_game.state.binc)
+        };
+        let bot_move = game.get_bot_move(move_time_budget(remaining_ms, increment_ms));
         println!("Bot thinks we should play: {}", bot_move.move_to_str());
 
         // Try to make the move.
@@ -208,7 +224,7 @@ async fn make_move(token: &str, game_id: &str, r#move: &str) -> Result<(), Strin
     return Ok(());
 }
 
-async fn run(token: &str) {
+async fn run(token: &str) -> Result<(), String> {
     let lichess_event_url = "https://lichess.org/api/stream/event";
     let client: reqwest::Client = reqwest::Client::new();
     let response_result: Result<reqwest::Response, reqwest::Error> = client
@@ -219,11 +235,16 @@ async fn run(token: &str) {
 
     let mut response = match response_result {
         Ok(r) => r,
-        Err(e) => {
-            print!("Error: {}", e);
-            return;
-        }
+        Err(e) => return Err(format!("Unable to connect to Lichess. Detail: {e}")),
     };
+
+    // For example, this happens when the token is invalid.
+    if !response.status().is_success() {
+        return Err(format!(
+            "Lichess refused the connection, check your token. Status: {}.",
+            response.status()
+        ));
+    }
 
     // The API will stream us data.
     while let Some(chunk) = response.chunk().await.unwrap() {
@@ -307,6 +328,8 @@ async fn run(token: &str) {
             continue;
         }
     }
+
+    return Ok(());
 }
 
 async fn accept_challenge(token: &str, game_id: &str) -> Result<(), String> {
