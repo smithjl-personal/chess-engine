@@ -303,23 +303,25 @@ pub fn dynamic_bishop_attacks(square: u64, block: u64) -> u64 {
             file_underflow = true;
         }
     };
-    while !rank_underflow && !file_underflow {
-        let focus_square: u64 = 1 << (rank * 8 + file);
-        attacks |= focus_square;
+    if !rank_underflow && !file_underflow {
+        loop {
+            let focus_square: u64 = 1 << (rank * 8 + file);
+            attacks |= focus_square;
 
-        // Exit if we are blocked.
-        if (focus_square & block) != 0 {
-            break;
+            // Exit if we are blocked.
+            if (focus_square & block) != 0 {
+                break;
+            }
+
+            rank = match rank.checked_sub(1) {
+                Some(r) => r,
+                None => break,
+            };
+            file = match file.checked_sub(1) {
+                Some(f) => f,
+                None => break,
+            };
         }
-
-        rank = match rank.checked_sub(1) {
-            Some(r) => r,
-            None => break,
-        };
-        file = match file.checked_sub(1) {
-            Some(f) => f,
-            None => break,
-        };
     }
 
     return attacks;

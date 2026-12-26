@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned so that new compiler releases cannot break the build by adding lints.
+  RUSTUP_TOOLCHAIN: 1.83.0
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.83.0 --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --check
+      # Fails on clippy errors only. There are still many style warnings to clean up.
+      - run: cargo clippy --all-targets --locked
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.83.0 --profile minimal
+      # Release mode, and including the deeper perft tests that are ignored by default.
+      - run: cargo test --release --locked -- --include-ignored
