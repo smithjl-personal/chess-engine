@@ -92,3 +92,30 @@ fn stored_bounds_are_not_used_as_exact_values() {
         }
     }
 }
+
+fn assert_mates_in(fen: &str, moves_to_mate: usize, depth: u32) {
+    let constants = Constants::new();
+    let mut game = game_from_fen(&constants, fen);
+    let attacker_is_white = game.white_to_move;
+
+    // The table is kept between moves, like in a real game.
+    for ply in 0..moves_to_mate * 2 - 1 {
+        assert!(!game.legal_moves.is_empty(), "Ended early: {fen}");
+        let (evaluation, best_move) = game.minimax(depth, i64::MIN, i64::MAX);
+        assert_eq!(evaluation > 0, attacker_is_white, "ply {ply} of {fen}");
+        game.make_move(&best_move.expect("There are legal moves."), true);
+    }
+    assert!(game.is_checkmate(), "No mate in {moves_to_mate}: {fen}");
+}
+
+#[test]
+fn plays_the_fastest_mate() {
+    for depth in 1..=5 {
+        assert_mates_in("7k/8/5KQ1/8/8/8/8/8 w - - 0 1", 1, depth);
+        assert_mates_in("8/8/8/8/8/5kq1/8/7K b - - 0 1", 1, depth);
+    }
+    // Two rooks, mate in 2.
+    for depth in 3..=5 {
+        assert_mates_in("7k/8/8/8/8/8/R7/1R4K1 w - - 0 1", 2, depth);
+    }
+}

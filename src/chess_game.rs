@@ -9,6 +9,40 @@ use crate::transposition_table_entry::{TranspositionTableEntry, TranspositionTab
 use std::collections::HashMap;
 use std::io;
 
+// Being mated right now. A mate further away is worth one less per ply, so that faster mates are
+// preferred. Regular evaluations are nowhere near this large.
+pub const MATE_EVALUATION: i64 = 1_000_000;
+const MATE_THRESHOLD: i64 = MATE_EVALUATION - 10_000;
+
+fn mated_evaluation(is_white_mated: bool, ply: u32) -> i64 {
+    let evaluation = MATE_EVALUATION - ply as i64;
+    return if is_white_mated {
+        -evaluation
+    } else {
+        evaluation
+    };
+}
+
+// The same position can be reached at different plies. So in the transposition table, mates are
+// stored as the distance from that position; instead of the distance from the root.
+fn evaluation_to_table(evaluation: i64, ply: u32) -> i64 {
+    if evaluation > MATE_THRESHOLD {
+        return evaluation + ply as i64;
+    } else if evaluation < -MATE_THRESHOLD {
+        return evaluation - ply as i64;
+    }
+    return evaluation;
+}
+
+fn evaluation_from_table(evaluation: i64, ply: u32) -> i64 {
+    if evaluation > MATE_THRESHOLD {
+        return evaluation - ply as i64;
+    } else if evaluation < -MATE_THRESHOLD {
+        return evaluation + ply as i64;
+    }
+    return evaluation;
+}
+
 // TODO: Research more on lifetime stuff.
 #[derive(Clone)]
 pub struct ChessGame<'a> {
@@ -2246,7 +2280,18 @@ impl<'a> ChessGame<'a> {
         return (best_evaluation, best_move);
     }
 
-    pub fn minimax(&mut self, depth: u32, mut alpha: i64, mut beta: i64) -> (i64, Option<Move>) {
+    pub fn minimax(&mut self, depth: u32, alpha: i64, beta: i64) -> (i64, Option<Move>) {
+        return self.search(depth, 0, alpha, beta);
+    }
+
+    // `ply` is the number of moves made since the root of the search.
+    fn search(
+        &mut self,
+        depth: u32,
+        ply: u32,
+        mut alpha: i64,
+        mut beta: i64,
+    ) -> (i64, Option<Move>) {
         self.debug_minimax_calls += 1;
 
         // The window shrinks during the search, but the result is a bound relative to the original.
@@ -2262,18 +2307,19 @@ impl<'a> ChessGame<'a> {
                 .expect("Guard clause filters this.");
             if entry.depth >= depth && self.zobrist_hash == entry.zobrist_hash {
                 //println!("{}Cache hit at good depth!", debug_depth_to_tabs(depth));
+                let evaluation = evaluation_from_table(entry.evaluation, ply);
                 match entry.node_type {
                     TranspositionTableNodeType::Exact => {
-                        return (entry.evaluation, entry.best_move);
+                        return (evaluation, entry.best_move);
                     }
                     TranspositionTableNodeType::LowerBound => {
-                        if entry.evaluation >= beta {
-                            return (entry.evaluation, entry.best_move);
+                        if evaluation >= beta {
+                            return (evaluation, entry.best_move);
                         }
                     }
                     TranspositionTableNodeType::UpperBound => {
-                        if entry.evaluation <= alpha {
-                            return (entry.evaluation, entry.best_move);
+                        if evaluation <= alpha {
+                            return (evaluation, entry.best_move);
                         }
                     }
                 }
@@ -2283,13 +2329,13 @@ impl<'a> ChessGame<'a> {
         if self.legal_moves.len() == 0 {
             if self.white_to_move {
                 if self.is_king_attacked(&Color::White) {
-                    return (std::i64::MIN, None);
+                    return (mated_evaluation(true, ply), None);
                 } else {
                     return (0, None);
                 }
             } else {
                 if self.is_king_attacked(&Color::Black) {
-                    return (std::i64::MAX, None);
+                    return (mated_evaluation(false, ply), None);
                 } else {
                     return (0, None);
                 }
@@ -2314,7 +2360,7 @@ impl<'a> ChessGame<'a> {
                 self.make_move(legal_move, true);
 
                 // Get the evaluation of that position.
-                (temp_evaluation, _) = self.minimax(depth - 1, alpha, beta);
+                (temp_evaluation, _) = self.search(depth - 1, ply + 1, alpha, beta);
 
                 // See if it's better.
                 if temp_evaluation > best_evaluation {
@@ -2339,7 +2385,7 @@ impl<'a> ChessGame<'a> {
                 self.make_move(legal_move, true);
 
                 // Get the evaluation of that position.
-                (temp_evaluation, _) = self.minimax(depth - 1, alpha, beta);
+                (temp_evaluation, _) = self.search(depth - 1, ply + 1, alpha, beta);
 
                 // See if it's better.
                 if temp_evaluation < best_evaluation {
@@ -2381,7 +2427,7 @@ impl<'a> ChessGame<'a> {
                 best_move: best_move,
                 depth: depth,
                 node_type: node,
-                evaluation: best_evaluation,
+                evaluation: evaluation_to_table(best_evaluation, ply),
                 age: time
                     .duration_since(std::time::UNIX_EPOCH)
                     .expect("Time went back?")
@@ -2405,13 +2451,13 @@ impl<'a> ChessGame<'a> {
         if self.legal_moves.len() == 0 {
             if self.white_to_move {
                 if self.is_king_attacked(&Color::White) {
-                    return (std::i64::MIN, None);
+                    return (mated_evaluation(true, 0), None);
                 } else {
                     return (0, None);
                 }
             } else {
                 if self.is_king_attacked(&Color::Black) {
-                    return (std::i64::MAX, None);
+                    return (mated_evaluation(false, 0), None);
                 } else {
                     return (0, None);
                 }
@@ -2439,7 +2485,7 @@ impl<'a> ChessGame<'a> {
                 self.debug_mimimax_moves_made.push(*legal_move);
 
                 // Get the evaluation of that position.
-                (temp_evaluation, _) = self.minimax(depth - 1, alpha, beta);
+                (temp_evaluation, _) = self.search(depth - 1, 1, alpha, beta);
 
                 // See if it's better.
                 if temp_evaluation > best_evaluation {
@@ -2475,7 +2521,7 @@ impl<'a> ChessGame<'a> {
                 self.debug_mimimax_moves_made.push(*legal_move);
 
                 // Get the evaluation of that position.
-                (temp_evaluation, _) = self.minimax(depth - 1, alpha, beta);
+                (temp_evaluation, _) = self.search(depth - 1, 1, alpha, beta);
 
                 // See if it's better.
                 if temp_evaluation < best_evaluation {
